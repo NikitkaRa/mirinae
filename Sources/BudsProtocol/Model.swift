@@ -257,10 +257,10 @@ public enum BudsModel: Int, CaseIterable, Sendable, Identifiable, Comparable, Co
             ]
         case .budsCore:
             // Core is not a renamed Buds FE: it has no head-tracking byte, its firmware has no
-            // reachable ambient-volume controls, and it uses a different FOTA container.
+            // reachable ambient-volume controls, and it uses the ABCDABCD OTA container.
             // It also rejects the legacy all-data sensor request (0x26).
             rules = [
-                .seamlessConnection: nil, .stereoPan: nil, .doubleTapVolume: nil,
+                .seamlessConnection: nil, .stereoPan: nil, .doubleTapVolume: nil, .firmwareUpdates: nil,
                 .noiseControl: nil,
                 .gamingMode: nil, .caseBattery: nil, .gearFitTest: nil, .fragmentedMessages: nil, .bixbyWakeup: nil,
                 .ambientSound: nil, .anc: nil, .ancNoiseReductionLevels: nil, .ambientSidetone: nil,

@@ -86,6 +86,7 @@ final class BudsController: ObservableObject {
     @Published private(set) var firmwareCheckStatus: String?
     @Published private(set) var isCheckingFirmware = false
     @Published private(set) var firmwareTransfer: FirmwareTransfer?
+    @Published private(set) var coreFirmwareTransfer: CoreFirmwareTransfer?
     @Published private(set) var renameStatus: String?
     @Published private(set) var isRenaming = false
     @Published private(set) var renameSucceeded = false
@@ -351,7 +352,7 @@ final class BudsController: ObservableObject {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isConnected, self.model.supports(.sensorDiagnostics),
-                    self.firmwareTransfer?.isActive != true
+                    self.firmwareUpdateActive != true
                 else { return }
                 self.send(Commands.debugAllData)
             }
@@ -369,6 +370,7 @@ final class BudsController: ObservableObject {
         refreshTimer?.invalidate()
         isFinding = false
         firmwareTransfer?.connectionDropped()
+        coreFirmwareTransfer?.connectionDropped()
         if requestedRefresh {
             connect()
             return
@@ -386,7 +388,7 @@ final class BudsController: ObservableObject {
     /// Models that stream status while the channel stays open can be polled in place.
     /// Other firmware only resends the full status after the control channel is reopened.
     func refreshStatus() {
-        guard isConnected, !refreshRequested, !isRenaming, firmwareTransfer?.isActive != true else { return }
+        guard isConnected, !refreshRequested, !isRenaming, !firmwareUpdateActive else { return }
         if model.supports(.sensorDiagnostics) || model.supports(.statusRefreshKeepsChannel) {
             note("Polling diagnostics")
             refreshRequested = true
@@ -430,7 +432,9 @@ final class BudsController: ObservableObject {
 
     private func scheduleReconnect(after seconds: Double? = nil) {
         guard UserDefaults.standard.bool(forKey: Preferences.autoConnect) else { return }
-        guard let device = selectedDevice, IOBluetoothDevice(addressString: device.address)?.isConnected() == true
+        let waitingForFirmware = coreFirmwareTransfer?.phase == .flashing
+        guard let device = selectedDevice,
+            waitingForFirmware || IOBluetoothDevice(addressString: device.address)?.isConnected() == true
         else { return }
         reconnectTask?.cancel()
         let delay = seconds ?? min(3 * pow(2, Double(reconnectAttempts)), 60)
@@ -579,6 +583,7 @@ final class BudsController: ObservableObject {
             versionInfoRaw = m.payload
             if let info = VersionInfo(m.payload) {
                 firmwareVersion = info.softwareVersion
+                coreFirmwareTransfer?.confirmInstalledVersion(info.softwareVersion)
             } else {
                 note("Could not decode VERSION_INFO_LONG for \(model.displayName)")
             }
@@ -602,6 +607,8 @@ final class BudsController: ObservableObject {
             }
         case .fotaOpen, .fotaControl, .fotaDownloadData, .fotaUpdate, .fotaResult:
             firmwareTransfer?.handle(m)
+        case let id where model == .budsCore && CoreOta.sessionIDs.contains(id):
+            coreFirmwareTransfer?.handle(m)
         default:
             break
         }
@@ -617,6 +624,10 @@ final class BudsController: ObservableObject {
     var newerFirmware: FirmwareBuild? {
         guard let current = currentFirmware, let newest = availableFirmware.first, newest > current else { return nil }
         return newest
+    }
+
+    var firmwareUpdateActive: Bool {
+        firmwareTransfer?.isActive == true || coreFirmwareTransfer?.isActive == true
     }
 
     func checkForFirmware() {
@@ -650,7 +661,7 @@ final class BudsController: ObservableObject {
         if s.basic.batteryLeft < 30 || s.basic.batteryRight < 30 {
             return FirmwareError.lowBattery.localizedDescription
         }
-        if firmwareTransfer?.isActive == true { return FirmwareError.busy.localizedDescription }
+        if firmwareUpdateActive { return FirmwareError.busy.localizedDescription }
         return nil
     }
 
@@ -660,8 +671,13 @@ final class BudsController: ObservableObject {
         let model = self.model
         Task { [weak self] in
             do {
-                let image = try await FirmwareArchive.download(build, expecting: model)
-                self?.installFirmware(image: image)
+                if model == .budsCore {
+                    let image = try await FirmwareArchive.downloadCore(build)
+                    self?.installCoreFirmware(image: image)
+                } else {
+                    let image = try await FirmwareArchive.download(build, expecting: model)
+                    self?.installFirmware(image: image)
+                }
             } catch {
                 self?.firmwareCheckStatus = error.localizedDescription
             }
@@ -690,11 +706,72 @@ final class BudsController: ObservableObject {
         transfer.start()
     }
 
-    /// Developer aid: downloads the build the earbuds already run and walks the session up to
-    /// the first data request.
-    func firmwareDryRun() {
-        guard let current = currentFirmware else { note("Dry run: firmware version not known yet"); return }
+    func installCoreFirmware(image: CoreFirmwareImage, dryRun: Bool = false) {
+        guard firmwarePreflightProblem == nil else { return }
+        stopHeadTracking()
+        autoRefreshTimer?.invalidate()
+        let transfer = CoreFirmwareTransfer(
+            image: image,
+            send: { [weak self] message in
+                self?.send(message, note: message.id == CoreOta.dataTrans ? "OTA_DATA_TRANS chunk" : nil)
+            },
+            log: { [weak self] text in
+                self?.note(text)
+            })
+        transfer.dryRun = dryRun
+        transfer.onDryRunComplete = { [weak self] in
+            // Core keeps the control channel open, so close it to abort the pending session.
+            self?.disconnect()
+            self?.connect()
+        }
+        coreFirmwareTransfer = transfer
+        firmwareCheckStatus = nil
+        transfer.start()
+    }
+
+    /// Installs the newest archive build. Used by the debug action after the user confirms an update.
+    func installNewestFirmware() {
+        if let problem = firmwarePreflightProblem {
+            note("Firmware install: \(problem)")
+            return
+        }
         let model = self.model
+        Task { [weak self] in
+            do {
+                let builds = try await FirmwareArchive.builds(for: model)
+                guard let newest = builds.first else {
+                    self?.note("Firmware install: the archive has no builds for \(model.displayName)")
+                    return
+                }
+                self?.note("Firmware install: starting \(newest.name)")
+                self?.installFirmware(newest)
+            } catch {
+                self?.note("Firmware install: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Developer aid: walks the session up to the first data request.
+    /// Core's installed build is often missing from the archive, so Core uses the newest image.
+    func firmwareDryRun() {
+        let model = self.model
+        if model == .budsCore {
+            Task { [weak self] in
+                do {
+                    let builds = try await FirmwareArchive.builds(for: .budsCore)
+                    guard let newest = builds.first else {
+                        self?.note("Dry run: the archive has no Buds Core builds")
+                        return
+                    }
+                    let image = try await FirmwareArchive.downloadCore(newest)
+                    self?.installCoreFirmware(image: image, dryRun: true)
+                } catch {
+                    self?.note("Dry run: \(error.localizedDescription)")
+                }
+            }
+            return
+        }
+        guard let current = currentFirmware else { note("Dry run: firmware version not known yet"); return }
         Task { [weak self] in
             do {
                 let image = try await FirmwareArchive.download(current, expecting: model)
@@ -708,6 +785,8 @@ final class BudsController: ObservableObject {
     func clearFirmwareTransfer() {
         firmwareTransfer?.cancel()
         firmwareTransfer = nil
+        coreFirmwareTransfer?.cancel()
+        coreFirmwareTransfer = nil
         startAutoRefresh()
     }
 

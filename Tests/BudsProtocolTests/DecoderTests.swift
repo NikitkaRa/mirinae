@@ -51,7 +51,7 @@ import Testing
     @Test func testBudsCoreCapabilities() {
         #expect(!BudsModel.budsCore.supports(.sensorDiagnostics))
         #expect(BudsModel.budsCore.supports(.statusRefreshKeepsChannel))
-        #expect(!BudsModel.budsCore.supports(.firmwareUpdates))
+        #expect(BudsModel.budsCore.supports(.firmwareUpdates))
         #expect(!BudsModel.budsCore.supports(.ambientCustomize))
         #expect(!BudsModel.budsCore.supports(.ambientSoundVolume))
         #expect(BudsModel.budsCore.supports(.noiseControl))
@@ -85,7 +85,7 @@ import Testing
         #expect(s.headTracking == nil)
         #expect(s.adjustSoundSync == nil)
         #expect(s.unparsedTail == [0x00, 0x01] + [UInt8](repeating: 0, count: 12))
-        #expect(!BudsModel.budsCore.supports(.firmwareUpdates))
+        #expect(BudsModel.budsCore.supports(.firmwareUpdates))
         #expect(!BudsModel.budsCore.supports(.ambientSoundVolume))
         #expect(!BudsModel.budsCore.supports(.ambientCustomize))
         #expect(BudsModel.budsFE.supports(.firmwareUpdates))
